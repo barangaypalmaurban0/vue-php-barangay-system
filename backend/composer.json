@@ -1,0 +1,14 @@
+{
+    "name": "palma-urbano/barangay-system",
+    "description": "Palma-Urbano Barangay Management System Backend",
+    "type": "project",
+    "require": {
+        "php": ">=7.4",
+        "phpmailer/phpmailer": "^6.9"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\": "src/"
+        }
+    }
+}

@@ -1,0 +1,199 @@
+<?php
+
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/Response.php';
+
+class ImageBasedPDFGenerator {
+    private $pdf;
+    private $isPreview = false;
+    
+    public function __construct() {
+        // Create new PDF document
+        $this->pdf = new TCPDF(PDF_PAGE_ORIENTATION, PDF_UNIT, PDF_PAGE_FORMAT, true, 'UTF-8', false);
+        
+        // Set document information
+        $this->pdf->SetCreator('Barangay Management System');
+        $this->pdf->SetAuthor('Barangay Office');
+        
+        // Remove default header/footer
+        $this->pdf->setPrintHeader(false);
+        $this->pdf->setPrintFooter(false);
+        
+        // Set margins
+        $this->pdf->SetMargins(20, 20, 20);
+        $this->pdf->SetAutoPageBreak(TRUE, 20);
+        
+        // Set font
+        $this->pdf->SetFont('times', '', 12);
+    }
+    
+    /**
+     * Generate certificate (fallback to text-based design)
+     */
+    public function generateCertificate($requestData, $userData) {
+        error_log("ImageBasedPDFGenerator: generateCertificate called (TEXT-BASED FALLBACK)");
+        error_log("ImageBasedPDFGenerator: Certificate type: " . $requestData['certificate_type']);
+        
+        try {
+            // Add page
+            $this->pdf->AddPage();
+            
+            // Create professional text-based certificate
+            $this->createTextBasedCertificate($requestData, $userData);
+            
+            // Add preview watermark if needed
+            if ($this->isPreview) {
+                $this->addPreviewWatermark();
+            }
+            
+            return $this->savePDF($requestData['id']);
+            
+        } catch (Exception $e) {
+            error_log("ImageBasedPDFGenerator: generateCertificate - ERROR: " . $e->getMessage());
+            throw $e;
+        }
+    }
+    
+    /**
+     * Create professional text-based certificate
+     */
+    private function createTextBasedCertificate($requestData, $userData) {
+        $fullName = strtoupper($userData['first_name'] . ' ' . ($userData['middle_name'] ? $userData['middle_name'] . ' ' : '') . $userData['last_name']);
+        $address = $userData['address'];
+        $purpose = $requestData['purpose'];
+        $certificateType = $requestData['certificate_type'];
+        
+        // Header
+        $this->pdf->SetFont('times', 'B', 16);
+        $this->pdf->SetTextColor(0, 0, 0);
+        $this->pdf->Cell(0, 10, 'REPUBLIC OF THE PHILIPPINES', 0, 1, 'C');
+        $this->pdf->Cell(0, 8, 'CITY OF BAGUIO', 0, 1, 'C');
+        $this->pdf->Cell(0, 8, 'BARANGAY PALMA-URBANO', 0, 1, 'C');
+        $this->pdf->Ln(10);
+        
+        // Certificate Title
+        $this->pdf->SetFont('times', 'B', 18);
+        $this->pdf->SetTextColor(128, 0, 0); // Dark red
+        $this->pdf->Cell(0, 12, strtoupper($certificateType), 0, 1, 'C');
+        $this->pdf->Ln(15);
+        
+        // TO WHOM IT MAY CONCERN
+        $this->pdf->SetFont('times', 'B', 12);
+        $this->pdf->SetTextColor(0, 0, 0);
+        $this->pdf->Cell(0, 8, 'TO WHOM IT MAY CONCERN:', 0, 1, 'L');
+        $this->pdf->Ln(8);
+        
+        // Main content
+        $this->pdf->SetFont('times', '', 11);
+        $content = $this->generateContentText($certificateType, $fullName, $address, $purpose);
+        $this->pdf->MultiCell(0, 6, $content, 0, 'J', false, 1, '', '', true, 0, false, true, 0, 'T', false);
+        
+        $this->pdf->Ln(15);
+        
+        // Date
+        $this->pdf->SetFont('times', '', 11);
+        $this->pdf->Cell(0, 6, 'Issued this ' . date('jS') . ' day of ' . date('F Y') . '.', 0, 1, 'L');
+        $this->pdf->Ln(20);
+        
+        // Signature section
+        $this->pdf->Cell(100, 6, '', 0, 0, 'L'); // Left space
+        $this->pdf->Cell(70, 6, '_________________________', 0, 1, 'C');
+        $this->pdf->Cell(100, 6, '', 0, 0, 'L'); // Left space
+        $this->pdf->SetFont('times', 'B', 10);
+        $this->pdf->Cell(70, 6, 'BARANGAY CAPTAIN', 0, 1, 'C');
+        
+        $this->pdf->Ln(15);
+        
+        // Applicant signature
+        $this->pdf->SetFont('times', '', 10);
+        $this->pdf->Cell(0, 6, 'Requested by:', 0, 1, 'L');
+        $this->pdf->Ln(5);
+        $this->pdf->Cell(70, 6, '_________________________', 0, 1, 'L');
+        $this->pdf->Cell(70, 6, 'Signature of Applicant', 0, 1, 'L');
+    }
+    
+    /**
+     * Generate content text based on certificate type
+     */
+    private function generateContentText($certificateType, $fullName, $address, $purpose) {
+        switch ($certificateType) {
+            case 'Barangay Clearance':
+                return "        This is to certify that Mr./Ms. $fullName of legal age, Filipino, is a bonafide resident of No. $address, Purok 1, Palma-Urbano Barangay, Baguio City since CY 2022 up to present.\n\n        FURTHER, this is to CERTIFY that he has NO derogatory NOR pending criminal/civil/administrative charges filed in this barangay.";
+                
+            case 'Affidavit for Solo Parent':
+                return "This is to certify that $fullName, of legal age, Filipino citizen, and a resident of $address, belongs to an indigent family in this barangay.\n\nThis certification is issued upon the request of the above-named person for " . strtolower($purpose) . ".\n\nThis certification is valid for six (6) months from the date of issue.";
+                
+            case 'Certificate of Low Income':
+                return "This is to certify that $fullName, of legal age, Filipino citizen, and a resident of $address, belongs to a low-income family in this barangay.\n\nThis certification is issued upon the request of the above-named person for " . strtolower($purpose) . ".\n\nThis certification is valid for six (6) months from the date of issue.";
+                
+            case 'Certificate of Residency':
+                return "This is to certify that $fullName, of legal age, Filipino citizen, is a bonafide resident of $address.\n\nThis certification is issued upon the request of the above-named person for " . strtolower($purpose) . ".\n\nThis certification is valid for six (6) months from the date of issue.";
+                
+            case 'Oath of Undertaking':
+                return "I, $fullName, of legal age, Filipino citizen, and a resident of $address, do hereby solemnly swear and undertake the following:\n\nThat I will comply with all the requirements and obligations as stated for " . strtolower($purpose) . ".\n\nThat I understand the legal implications of this undertaking and agree to abide by all terms and conditions.\n\nThis oath is valid for six (6) months from the date of issue.";
+                
+            case 'Business Permit':
+                return "        This is to certify that Mr./Ms. $fullName, of legal age, Filipino citizen, and a bonafide resident of $address, Purok 1, Palma-Urbano Barangay, Baguio City.\n\n        This certification is issued to support the business permit application for " . strtolower($purpose) . ".\n\n        FURTHER, this is to CERTIFY that the above-named person has NO derogatory records and is in good standing within this barangay jurisdiction.\n\n        This endorsement is valid for six (6) months from the date of issue and is issued for business permit purposes only.";
+                
+            default:
+                return "This is to certify that $fullName, of legal age, Filipino citizen, and a resident of $address.\n\nThis certification is issued upon the request of the above-named person for " . strtolower($purpose) . ".\n\nThis certification is valid for six (6) months from the date of issue.";
+        }
+    }
+    
+    /**
+     * Add preview watermark
+     */
+    private function addPreviewWatermark() {
+        $this->pdf->SetAlpha(0.3);
+        $this->pdf->SetFont('times', 'B', 40);
+        $this->pdf->SetTextColor(255, 0, 0); // Red color
+        $this->pdf->SetXY(20, 120);
+        $this->pdf->Cell(0, 0, 'PREVIEW ONLY', 0, 0, 'C');
+        $this->pdf->SetAlpha(1);
+        $this->pdf->SetTextColor(0, 0, 0);
+    }
+    
+    /**
+     * Generate preview PDF
+     */
+    public function generatePreviewPDF($requestData, $userData) {
+        error_log("ImageBasedPDFGenerator: generatePreviewPDF called (TEXT-BASED)");
+        
+        // Set preview flag
+        $this->isPreview = true;
+        
+        // Generate certificate with preview watermark
+        return $this->generateCertificate($requestData, $userData);
+    }
+    
+    /**
+     * Save PDF to file
+     */
+    private function savePDF($requestId) {
+        $prefix = $this->isPreview ? 'preview_' : 'certificate_';
+        $filename = $prefix . $requestId . '_' . time() . '.pdf';
+        
+        $directory = $this->isPreview ? 
+            __DIR__ . '/../uploads/previews/' : 
+            __DIR__ . '/../uploads/certificates/';
+            
+        $filepath = $directory . $filename;
+        
+        // Ensure directory exists
+        if (!file_exists($directory)) {
+            mkdir($directory, 0755, true);
+        }
+        
+        $this->pdf->Output($filepath, 'F');
+        
+        error_log("ImageBasedPDFGenerator: PDF saved as: $filename");
+        return $filename;
+    }
+    
+    /**
+     * Output PDF to browser
+     */
+    public function outputPDF($filename) {
+        $this->pdf->Output($filename, 'I');
+    }
+}

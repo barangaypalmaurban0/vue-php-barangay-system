@@ -1,0 +1,383 @@
+<?php
+require_once __DIR__ . '/../models/Request.php';
+require_once __DIR__ . '/../models/User.php';
+require_once __DIR__ . '/../models/ActivityLog.php';
+require_once __DIR__ . '/../utils/Response.php';
+require_once __DIR__ . '/../utils/PDFGenerator.php';
+require_once __DIR__ . '/../utils/EmailService.php';
+require_once __DIR__ . '/../middleware/Auth.php';
+
+class RequestController {
+    private $requestModel;
+    private $userModel;
+    
+    public function __construct() {
+        $this->requestModel = new Request();
+        $this->userModel = new User();
+    }
+    
+    public function index() {
+        $authUser = Auth::check();
+        
+        $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+        $limit = isset($_GET['limit']) ? (int)$_GET['limit'] : 20;
+        $offset = ($page - 1) * $limit;
+        
+        $filters = [
+            'search' => $_GET['search'] ?? null,
+            'status' => $_GET['status'] ?? null,
+            'certificate_type' => $_GET['certificate_type'] ?? null,
+            'date_from' => $_GET['date_from'] ?? null,
+            'date_to' => $_GET['date_to'] ?? null,
+            'limit' => $limit,
+            'offset' => $offset
+        ];
+        
+        // If resident, only show their requests
+        if ($authUser['role'] === 'resident') {
+            $filters['resident_id'] = $authUser['user_id'];
+        }
+        
+        $requests = $this->requestModel->getAll($filters);
+        $total = $this->requestModel->count($filters);
+        
+        $pagination = [
+            'page' => $page,
+            'limit' => $limit,
+            'total' => $total,
+            'totalPages' => ceil($total / $limit)
+        ];
+        
+        Response::success($requests, 'Requests retrieved successfully', $pagination);
+    }
+    
+    public function show($id) {
+        $authUser = Auth::check();
+        
+        $request = $this->requestModel->findById($id);
+        
+        if (!$request) {
+            Response::error('Request not found', 404);
+        }
+        
+        // Check if resident can access this request
+        if ($authUser['role'] === 'resident' && $request['resident_id'] !== $authUser['user_id']) {
+            Response::error('Unauthorized access', 403);
+        }
+        
+        // If resident is viewing their own request, add their profile data
+        if ($authUser['role'] === 'resident') {
+            $userData = $this->userModel->findById($authUser['user_id']);
+            if ($userData) {
+                $request['first_name'] = $userData['first_name'] ?? 'Unknown';
+                $request['last_name'] = $userData['last_name'] ?? 'Resident';
+                $request['email'] = $userData['email'] ?? 'N/A';
+                $request['contact'] = $userData['contact'] ?? null;
+                $request['address'] = $userData['address'] ?? null;
+                $request['avatar_url'] = $userData['avatar_url'] ?? null;
+            }
+        }
+        
+        error_log('Request details for ID ' . $id . ': ' . json_encode($request));
+        
+        Response::success($request);
+    }
+    
+    public function store() {
+        $authUser = Auth::check();
+        
+        $data = json_decode(file_get_contents("php://input"), true);
+        
+        // Validation
+        $required = ['certificate_type', 'purpose'];
+        foreach ($required as $field) {
+            if (!isset($data[$field]) || empty($data[$field])) {
+                Response::error("Field $field is required", 400);
+            }
+        }
+        
+        if (strlen($data['purpose']) < 10) {
+            Response::error('Purpose must be at least 10 characters', 400);
+        }
+        
+        // Set resident_id from authenticated user
+        if ($authUser['role'] === 'resident') {
+            $data['resident_id'] = $authUser['user_id'];
+        } elseif ($authUser['role'] === 'admin') {
+            // Admin must provide resident_id
+            if (!isset($data['resident_id']) || empty($data['resident_id'])) {
+                Response::error('Field resident_id is required for admin', 400);
+            }
+        }
+        
+        // Set default status
+        if (!isset($data['status'])) {
+            $data['status'] = 'Pending';
+        }
+        
+        $requestId = $this->requestModel->create($data);
+        
+        // Get the created request to return full data
+        $createdRequest = $this->requestModel->findById($requestId);
+        
+        // Send email notification for request submission
+        try {
+            $emailService = new EmailService();
+            $userData = $this->userModel->findById($data['resident_id']);
+            
+            if ($userData && !empty($userData['email'])) {
+                error_log("RequestController: Sending submission email to " . $userData['email']);
+                $emailResult = $emailService->sendRequestNotification(
+                    $userData['email'],
+                    $createdRequest,
+                    'submitted'
+                );
+                error_log("RequestController: Email result - " . json_encode($emailResult));
+            } else {
+                error_log("RequestController: No email found for user ID " . $data['resident_id']);
+            }
+        } catch (Exception $e) {
+            error_log("RequestController: Email sending failed - " . $e->getMessage());
+            // Don't fail the request if email fails
+        }
+        
+        // Log request submission activity
+        ActivityLog::log(
+            $authUser['user_id'],
+            'submit_request',
+            'request',
+            $requestId,
+            [
+                'certificate_type' => $data['certificate_type'],
+                'purpose' => $data['purpose']
+            ]
+        );
+        
+        Response::created($createdRequest, 'Request submitted successfully');
+    }
+    
+    public function approve($id) {
+        $authUser = Auth::requireAdmin();
+        
+        error_log("=== APPROVE REQUEST START === ID: $id");
+        
+        $request = $this->requestModel->findById($id);
+        
+        if (!$request) {
+            error_log("ERROR: Request not found - ID: $id");
+            Response::error('Request not found', 404);
+        }
+        
+        error_log("Request found: " . json_encode($request));
+        
+        if ($request['status'] !== 'Pending') {
+            error_log("ERROR: Request status is not Pending - Status: " . $request['status']);
+            Response::error('Only pending requests can be approved', 400);
+        }
+        
+        try {
+            // Get user data for PDF generation
+            error_log("Fetching resident details for user_id: " . $request['resident_id']);
+            $userData = $this->userModel->findById($request['resident_id']);
+            
+            if (!$userData) {
+                error_log("ERROR: Resident not found - ID: " . $request['resident_id']);
+                Response::error('Resident not found', 404);
+            }
+            
+            error_log("Resident query result: " . json_encode($userData));
+            
+            // Generate PDF certificate
+            error_log("Starting PDF generation...");
+            $pdfGenerator = new PDFGenerator();
+            $certificateFilename = $pdfGenerator->generateCertificate($request, $userData);
+            error_log("PDF generated successfully: $certificateFilename");
+            
+            // Update request with approval details
+            error_log("Updating request in database...");
+            $updateResult = $this->requestModel->approve($id, $authUser['user_id'], $certificateFilename);
+            error_log("Database update result: " . ($updateResult ? 'SUCCESS' : 'FAILED'));
+            
+            // Log request approval activity
+            error_log("Logging activity...");
+            ActivityLog::log(
+                $authUser['user_id'],
+                'approve_request',
+                'request',
+                $id,
+                [
+                    'certificate_type' => $request['certificate_type'],
+                    'resident_id' => $request['resident_id'],
+                    'certificate_path' => $certificateFilename
+                ]
+            );
+            
+            // Send email notification for request approval
+            try {
+                error_log("Sending approval email notification...");
+                $emailService = new EmailService();
+                
+                if ($userData && !empty($userData['email'])) {
+                    error_log("RequestController: Sending approval email to " . $userData['email']);
+                    $emailResult = $emailService->sendRequestNotification(
+                        $userData['email'],
+                        $request,
+                        'approved'
+                    );
+                    error_log("RequestController: Approval email result - " . json_encode($emailResult));
+                } else {
+                    error_log("RequestController: No email found for user ID " . $request['resident_id']);
+                }
+            } catch (Exception $e) {
+                error_log("RequestController: Approval email sending failed - " . $e->getMessage());
+                // Don't fail the approval if email fails
+            }
+            
+            error_log("=== APPROVE REQUEST SUCCESS ===");
+            Response::success([
+                'certificate_path' => $certificateFilename
+            ], 'Request approved successfully');
+            
+        } catch (Exception $e) {
+            error_log('=== APPROVE REQUEST FAILED ===');
+            error_log('Exception: ' . $e->getMessage());
+            error_log('File: ' . $e->getFile() . ':' . $e->getLine());
+            error_log('Trace: ' . $e->getTraceAsString());
+            Response::error('Failed to generate certificate: ' . $e->getMessage(), 500);
+        } catch (Error $e) {
+            error_log('=== APPROVE REQUEST FATAL ERROR ===');
+            error_log('Error: ' . $e->getMessage());
+            error_log('File: ' . $e->getFile() . ':' . $e->getLine());
+            error_log('Trace: ' . $e->getTraceAsString());
+            Response::error('A critical error occurred', 500);
+        }
+    }
+    
+    public function deny($id) {
+        $authUser = Auth::requireAdmin();
+        
+        $data = json_decode(file_get_contents("php://input"), true);
+        
+        if (!isset($data['denial_reason']) || strlen($data['denial_reason']) < 10) {
+            Response::error('Denial reason must be at least 10 characters', 400);
+        }
+        
+        $request = $this->requestModel->findById($id);
+        
+        if (!$request) {
+            Response::error('Request not found', 404);
+        }
+        
+        if ($request['status'] !== 'Pending') {
+            Response::error('Only pending requests can be denied', 400);
+        }
+        
+        $this->requestModel->deny($id, $data['denial_reason']);
+        
+        // Send email notification for request denial
+        try {
+            $emailService = new EmailService();
+            $userData = $this->userModel->findById($request['resident_id']);
+            
+            if ($userData && !empty($userData['email'])) {
+                error_log("RequestController: Sending denial email to " . $userData['email']);
+                
+                // Add denial reason to request data for email template
+                $requestWithReason = array_merge($request, [
+                    'denial_reason' => $data['denial_reason']
+                ]);
+                
+                $emailResult = $emailService->sendRequestNotification(
+                    $userData['email'],
+                    $requestWithReason,
+                    'denied'
+                );
+                error_log("RequestController: Denial email result - " . json_encode($emailResult));
+            } else {
+                error_log("RequestController: No email found for user ID " . $request['resident_id']);
+            }
+        } catch (Exception $e) {
+            error_log("RequestController: Denial email sending failed - " . $e->getMessage());
+            // Don't fail the denial if email fails
+        }
+        
+        // Log request denial activity
+        ActivityLog::log(
+            $authUser['user_id'],
+            'deny_request',
+            'request',
+            $id,
+            [
+                'certificate_type' => $request['certificate_type'],
+                'resident_id' => $request['resident_id'],
+                'denial_reason' => $data['denial_reason']
+            ]
+        );
+        
+        Response::success(null, 'Request denied successfully');
+    }
+    
+    public function downloadCertificate($id) {
+        error_log("=== DOWNLOAD CERTIFICATE START === ID: $id");
+        
+        try {
+            $authUser = Auth::check();
+            error_log("Download: Auth user role: " . $authUser['role']);
+            
+            error_log("Download: Fetching request from database...");
+            $request = $this->requestModel->findById($id);
+            
+            if (!$request) {
+                error_log("Download ERROR: Request not found - ID: $id");
+                Response::error('Request not found', 404);
+            }
+            
+            error_log("Download: Request found, status: " . $request['status']);
+            error_log("Download: Certificate path: " . ($request['certificate_path'] ?? 'NULL'));
+            
+            // Check if resident can access this certificate
+            if ($authUser['role'] === 'resident' && $request['resident_id'] !== $authUser['user_id']) {
+                error_log("Download ERROR: Unauthorized access");
+                Response::error('Unauthorized access', 403);
+            }
+            
+            if ($request['status'] !== 'Approved') {
+                error_log("Download ERROR: Request not approved");
+                Response::error('Certificate not available. Request must be approved first.', 400);
+            }
+            
+            if (empty($request['certificate_path'])) {
+                error_log("Download ERROR: Certificate path is empty");
+                Response::error('Certificate file not found', 404);
+            }
+            
+            $filepath = __DIR__ . '/../uploads/certificates/' . $request['certificate_path'];
+            error_log("Download: Full file path: $filepath");
+            
+            if (!file_exists($filepath)) {
+                error_log("Download ERROR: File does not exist at path: $filepath");
+                Response::error('Certificate file does not exist', 404);
+            }
+            
+            error_log("Download: File exists, size: " . filesize($filepath) . " bytes");
+            error_log("Download: Sending file to browser...");
+            
+            // Set headers for PDF download
+            header('Content-Type: application/pdf');
+            header('Content-Disposition: attachment; filename="' . basename($request['certificate_path']) . '"');
+            header('Content-Length: ' . filesize($filepath));
+            header('Cache-Control: private, max-age=0, must-revalidate');
+            header('Pragma: public');
+            
+            // Output file
+            readfile($filepath);
+            error_log("=== DOWNLOAD CERTIFICATE SUCCESS ===");
+            exit;
+        } catch (Exception $e) {
+            error_log("=== DOWNLOAD CERTIFICATE FAILED ===");
+            error_log("Exception: " . $e->getMessage());
+            error_log("File: " . $e->getFile() . ":" . $e->getLine());
+            Response::error('Failed to download certificate: ' . $e->getMessage(), 500);
+        }
+    }
+}

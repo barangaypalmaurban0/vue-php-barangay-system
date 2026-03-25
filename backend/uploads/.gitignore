@@ -1,0 +1,15 @@
+# Ignore all uploaded files
+*
+!.gitignore
+!.htaccess
+!avatars/
+!documents/
+!certificates/
+
+# Keep directory structure
+avatars/*
+!avatars/.gitkeep
+documents/*
+!documents/.gitkeep
+certificates/*
+!certificates/.gitkeep
